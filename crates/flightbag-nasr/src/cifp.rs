@@ -19,6 +19,10 @@ use crate::corrections::{Correction, correction_of};
 use crate::cycles::ResolvedCycle;
 use crate::fetch::{FetchError, NasrArchiveFingerprint, Transport};
 
+pub mod legs;
+
+use legs::read_leg_guidance;
+
 /// Official FAA 28-day CIFP publication base directory.
 pub const CIFP_BASE_URL: &str = "https://aeronav.faa.gov/Upload_313-d/cifp";
 
@@ -67,6 +71,12 @@ pub struct CifpCounts {
     /// sea level, and any that cannot be read. An altitude the file calls unknown is not one.
     #[serde(default)]
     pub unstored_altitudes: usize,
+    /// Localizers (`PI`).
+    #[serde(default)]
+    pub localizers: usize,
+    /// Fields of procedure legs, such as courses and lengths, that are neither blank nor readable.
+    #[serde(default)]
+    pub unread_leg_fields: usize,
 }
 
 /// Complete compiled CIFP airway and terminal procedure dataset for one 28-day AIRAC cycle.
@@ -394,6 +404,7 @@ struct FixDictionary {
     enroute_waypoints: BTreeMap<([u8; 2], String), (i32, i32)>,
     vhf_navaids: BTreeMap<([u8; 2], String), (i32, i32)>,
     enroute_ndbs: BTreeMap<([u8; 2], String), (i32, i32)>,
+    localizers: BTreeMap<(String, String), (i32, i32)>,
 }
 
 impl FixDictionary {
@@ -440,6 +451,24 @@ impl FixDictionary {
             ),
             _ => (CifpWaypointKind::EnrouteWaypoint, None),
         }
+    }
+
+    /// Like [`Self::resolve`], for a recommended navaid, which may be a localizer.
+    fn resolve_navaid(
+        &self,
+        airport_ctx: &str,
+        ident: &str,
+        region: [u8; 2],
+        sec: &[u8],
+    ) -> (CifpWaypointKind, Option<(i32, i32)>) {
+        if sec != b"PI" {
+            return self.resolve(airport_ctx, ident, region, sec);
+        }
+        let key = (airport_ctx.to_owned(), ident.to_owned());
+        (
+            CifpWaypointKind::Localizer,
+            self.localizers.get(&key).copied(),
+        )
     }
 }
 
@@ -526,6 +555,17 @@ pub fn compile_cifp_bytes(
                     {
                         dict.terminal_waypoints.insert((apt, fix), pos);
                         counts.terminal_waypoints = counts.terminal_waypoints.saturating_add(1);
+                    }
+                }
+                Some(b'I') => {
+                    let apt = ascii_trim(cols(line, 7, 10));
+                    let ident = ascii_trim(cols(line, 14, 17));
+                    if !apt.is_empty()
+                        && !ident.is_empty()
+                        && let Some(pos) = parse_lat_lon_e6(cols(line, 33, 41), cols(line, 42, 51))
+                    {
+                        dict.localizers.insert((apt, ident), pos);
+                        counts.localizers = counts.localizers.saturating_add(1);
                     }
                 }
                 _ => {}
@@ -708,6 +748,8 @@ pub fn compile_cifp_bytes(
             let (alt_constraint, alt1_ft, alt2_ft) =
                 classify_alt_constraint(alt_desc, alt1_ft, alt2_ft);
             let speed_limit_kt = parse_u16_ascii(cols(line, 100, 102));
+            let (guidance, unread) = read_leg_guidance(line, &airport_ident, &dict);
+            counts.unread_leg_fields = counts.unread_leg_fields.saturating_add(unread);
 
             let pkey: ProcKey = (
                 pad_ident_8(&airport_ident),
@@ -764,6 +806,7 @@ pub fn compile_cifp_bytes(
                     is_iaf,
                     is_faf,
                     is_mapt,
+                    guidance,
                 });
                 counts.procedure_legs = counts.procedure_legs.saturating_add(1);
             }
@@ -814,60 +857,47 @@ pub fn compile_cifp_bytes(
     })
 }
 
-/// Encodes `compiled` into a deterministic `FBCIFP01` binary image (`cifp_procedures.bin`).
-///
-/// # Errors
-///
-/// Returns [`CifpCompileError::Encode`] if any table exceeds `u32` or `u16` format bounds.
-pub fn encode_cifp_binary(compiled: &CompiledCifp) -> Result<Vec<u8>, CifpCompileError> {
-    let airway_count = u32::try_from(compiled.airways.len())
-        .map_err(|_| CifpCompileError::Encode("airway_count overflow".into()))?;
-    let total_awy_fixes: usize = compiled.airways.iter().map(|a| a.fixes.len()).sum();
-    let airway_fix_count = u32::try_from(total_awy_fixes)
-        .map_err(|_| CifpCompileError::Encode("airway_fix_count overflow".into()))?;
-
-    let procedure_count = u32::try_from(compiled.procedures.len())
-        .map_err(|_| CifpCompileError::Encode("procedure_count overflow".into()))?;
-    let total_transitions: usize = compiled
-        .procedures
-        .iter()
-        .map(|p| p.transitions.len())
-        .sum();
-    let transition_count = u32::try_from(total_transitions)
-        .map_err(|_| CifpCompileError::Encode("transition_count overflow".into()))?;
-    let total_legs: usize = compiled
-        .procedures
-        .iter()
-        .flat_map(|p| p.transitions.iter())
-        .map(|t| t.legs.len())
-        .sum();
-    let leg_count = u32::try_from(total_legs)
-        .map_err(|_| CifpCompileError::Encode("leg_count overflow".into()))?;
-
-    let total_bytes = 48_usize
-        .saturating_add(compiled.airways.len().saturating_mul(16))
-        .saturating_add(total_awy_fixes.saturating_mul(24))
-        .saturating_add(compiled.procedures.len().saturating_mul(24))
-        .saturating_add(total_transitions.saturating_mul(16))
-        .saturating_add(total_legs.saturating_mul(32));
-
-    let mut out = Vec::with_capacity(total_bytes);
-
-    // Header (`48` bytes).
-    out.extend_from_slice(&FBCIFP01_MAGIC);
-    out.extend_from_slice(&FBCIFP01_VERSION.to_le_bytes());
+/// Writes the header (`48` bytes) of a pack with the row counts of its five tables.
+fn encode_header(
+    out: &mut Vec<u8>,
+    compiled: &CompiledCifp,
+    magic: [u8; 8],
+    version: u32,
+) -> Result<(), CifpCompileError> {
+    let transitions = || compiled.procedures.iter().flat_map(|p| &p.transitions);
+    let rows = [
+        ("airway", compiled.airways.len()),
+        (
+            "airway_fix",
+            compiled.airways.iter().map(|a| a.fixes.len()).sum(),
+        ),
+        ("procedure", compiled.procedures.len()),
+        ("transition", transitions().count()),
+        ("leg", transitions().map(|t| t.legs.len()).sum()),
+    ];
+    out.extend_from_slice(&magic);
+    out.extend_from_slice(&version.to_le_bytes());
     let mut airac_4 = [b'0'; 4];
     for (dst, src) in airac_4.iter_mut().zip(compiled.airac_code.bytes()) {
         *dst = src;
     }
     out.extend_from_slice(&airac_4);
-    out.extend_from_slice(&airway_count.to_le_bytes());
-    out.extend_from_slice(&airway_fix_count.to_le_bytes());
-    out.extend_from_slice(&procedure_count.to_le_bytes());
-    out.extend_from_slice(&transition_count.to_le_bytes());
-    out.extend_from_slice(&leg_count.to_le_bytes());
+    for (table, count) in rows {
+        let count = u32::try_from(count)
+            .map_err(|_| CifpCompileError::Encode(format!("{table}_count overflow")))?;
+        out.extend_from_slice(&count.to_le_bytes());
+    }
     out.extend_from_slice(&[0_u8; 12]);
+    Ok(())
+}
 
+/// Writes the tables before the legs. The packs differ only in their airway fixes, whose rows
+/// `encode_fix` writes.
+fn encode_index_tables(
+    out: &mut Vec<u8>,
+    compiled: &CompiledCifp,
+    encode_fix: impl Fn(&mut Vec<u8>, &CifpAirwayFix) -> Result<(), CifpCompileError>,
+) -> Result<(), CifpCompileError> {
     // Table 1: Airways (`16` bytes each).
     let mut next_awy_fix_idx: u32 = 0;
     for awy in &compiled.airways {
@@ -882,22 +912,9 @@ pub fn encode_cifp_binary(compiled: &CompiledCifp) -> Result<Vec<u8>, CifpCompil
         next_awy_fix_idx = next_awy_fix_idx.saturating_add(u32::from(fix_cnt));
     }
 
-    // Table 2: Airway Fixes (`24` bytes each).
-    for awy in &compiled.airways {
-        for fx in &awy.fixes {
-            out.extend_from_slice(&pad_ident_8(&fx.fix_ident));
-            out.extend_from_slice(&fx.icao_region);
-            out.push(fx.kind.code());
-            out.push(u8::from(fx.segment_break_after));
-            out.extend_from_slice(&fx.latitude_e6.to_le_bytes());
-            out.extend_from_slice(&fx.longitude_e6.to_le_bytes());
-            // The row has room for one minimum, in hundreds of feet: the one that is enough in
-            // both directions, rounded up. The maximum is rounded down.
-            let min_h = u16::try_from(fx.min_alt_both_ways_ft().div_ceil(100)).unwrap_or(u16::MAX);
-            let max_h = u16::try_from((fx.max_alt_ft / 100).min(65_535)).unwrap_or(u16::MAX);
-            out.extend_from_slice(&min_h.to_le_bytes());
-            out.extend_from_slice(&max_h.to_le_bytes());
-        }
+    // Table 2: Airway Fixes.
+    for fix in compiled.airways.iter().flat_map(|a| &a.fixes) {
+        encode_fix(out, fix)?;
     }
 
     // Table 3: Procedures (`24` bytes each).
@@ -936,6 +953,35 @@ pub fn encode_cifp_binary(compiled: &CompiledCifp) -> Result<Vec<u8>, CifpCompil
             next_leg_idx = next_leg_idx.saturating_add(u32::from(lg_cnt));
         }
     }
+    Ok(())
+}
+
+/// Writes one airway fix of `FBCIFP01` (`24` bytes).
+fn encode_airway_fix(out: &mut Vec<u8>, fx: &CifpAirwayFix) -> Result<(), CifpCompileError> {
+    out.extend_from_slice(&pad_ident_8(&fx.fix_ident));
+    out.extend_from_slice(&fx.icao_region);
+    out.push(fx.kind.code());
+    out.push(u8::from(fx.segment_break_after));
+    out.extend_from_slice(&fx.latitude_e6.to_le_bytes());
+    out.extend_from_slice(&fx.longitude_e6.to_le_bytes());
+    // The row has room for one minimum, in hundreds of feet: the one that is enough in
+    // both directions, rounded up. The maximum is rounded down.
+    let min_h = u16::try_from(fx.min_alt_both_ways_ft().div_ceil(100)).unwrap_or(u16::MAX);
+    let max_h = u16::try_from((fx.max_alt_ft / 100).min(65_535)).unwrap_or(u16::MAX);
+    out.extend_from_slice(&min_h.to_le_bytes());
+    out.extend_from_slice(&max_h.to_le_bytes());
+    Ok(())
+}
+
+/// Encodes `compiled` into a deterministic `FBCIFP01` binary image (`cifp_procedures.bin`).
+///
+/// # Errors
+///
+/// Returns [`CifpCompileError::Encode`] if any table exceeds `u32` or `u16` format bounds.
+pub fn encode_cifp_binary(compiled: &CompiledCifp) -> Result<Vec<u8>, CifpCompileError> {
+    let mut out = Vec::new();
+    encode_header(&mut out, compiled, FBCIFP01_MAGIC, FBCIFP01_VERSION)?;
+    encode_index_tables(&mut out, compiled, encode_airway_fix)?;
 
     // Table 5: Procedure Legs (`32` bytes each).
     for proc_item in &compiled.procedures {
@@ -975,6 +1021,30 @@ pub fn encode_cifp_binary(compiled: &CompiledCifp) -> Result<Vec<u8>, CifpCompil
     Ok(out)
 }
 
+/// Writes `bytes` to `path` in one step and their SHA-256 to `<path>.sha256`, and returns the file
+/// name and the digest.
+fn write_with_digest(path: &Path, bytes: &[u8]) -> Result<(String, String), CifpCompileError> {
+    let io_error = |path: &Path| {
+        let path = path.to_path_buf();
+        move |source| CifpCompileError::Io { path, source }
+    };
+    let filename = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| CifpCompileError::Encode(format!("{} names no file", path.display())))?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(io_error(parent))?;
+    }
+    let part = path.with_file_name(format!("{filename}.part"));
+    fs::write(&part, bytes).map_err(io_error(&part))?;
+    fs::rename(&part, path).map_err(io_error(path))?;
+
+    let sha256_hex = flightbag_core::lower_hex(&Sha256::digest(bytes));
+    let sidecar = path.with_file_name(format!("{filename}.sha256"));
+    fs::write(&sidecar, format!("{sha256_hex}  {filename}\n")).map_err(io_error(&sidecar))?;
+    Ok((filename, sha256_hex))
+}
+
 /// Writes `cifp_procedures.bin`, `cifp_procedures.bin.sha256`, and `cifp_faa_cifp.json`, returning
 /// validated [`EditionManifest`] and [`PublishedCifpManifest`] records.
 ///
@@ -990,35 +1060,7 @@ pub fn write_cifp_pack(
 ) -> Result<(EditionManifest, PublishedCifpManifest), CifpCompileError> {
     let bin_bytes = encode_cifp_binary(compiled)?;
     let size_bytes = bin_bytes.len() as u64;
-    let sha256_hex = flightbag_core::lower_hex(&Sha256::digest(&bin_bytes));
-
-    if let Some(parent) = bin_path.parent() {
-        fs::create_dir_all(parent).map_err(|source| CifpCompileError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
-    let part = bin_path.with_extension("bin.part");
-    fs::write(&part, &bin_bytes).map_err(|source| CifpCompileError::Io {
-        path: part.clone(),
-        source,
-    })?;
-    fs::rename(&part, bin_path).map_err(|source| CifpCompileError::Io {
-        path: bin_path.to_path_buf(),
-        source,
-    })?;
-
-    let bin_filename = bin_path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "cifp_procedures.bin".to_owned());
-    let sidecar_path = bin_path.with_file_name(format!("{bin_filename}.sha256"));
-    fs::write(&sidecar_path, format!("{sha256_hex}  {bin_filename}\n")).map_err(|source| {
-        CifpCompileError::Io {
-            path: sidecar_path,
-            source,
-        }
-    })?;
+    let (bin_filename, sha256_hex) = write_with_digest(bin_path, &bin_bytes)?;
 
     let cifp_digest = SourceDigest::new(
         AuthoritySource::FaaCifpArinc424,
@@ -1113,7 +1155,11 @@ fn two_bytes(raw: &[u8]) -> [u8; 2] {
 }
 
 fn pad_ident_8(ident: &str) -> [u8; 8] {
-    let mut out = [0_u8; 8];
+    pad_ident(ident)
+}
+
+fn pad_ident<const N: usize>(ident: &str) -> [u8; N] {
+    let mut out = [0_u8; N];
     for (dst, src) in out.iter_mut().zip(ident.bytes()) {
         *dst = src.to_ascii_uppercase();
     }

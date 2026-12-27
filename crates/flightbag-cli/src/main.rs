@@ -19,6 +19,7 @@ use flightbag_nasr::charts::{
     RasterChartSeries, US_CHART_BOUNDS, harvest_raster_chart_tiles, probe_chart_series,
     resolve_chart_cycle,
 };
+use flightbag_nasr::cifp::legs::write_cifp_legs_pack;
 use flightbag_nasr::cifp::{
     CifpCounts, cifp_url, compile_cifp_zip, fetch_cifp_zip, fingerprint_local_cifp_zip,
     write_cifp_pack,
@@ -793,6 +794,16 @@ fn run_build_cifp(
         compiled.counts.approaches,
         manifest_path.display()
     );
+    let legs_path = out_dir.join("cifp_legs.bin");
+    let legs_bytes = write_cifp_legs_pack(&compiled, &legs_path)?;
+    eprintln!("==> Wrote {} ({legs_bytes} bytes)", legs_path.display());
+    if compiled.counts.unread_leg_fields > 0 {
+        eprintln!(
+            "==> WARNING: {} fields of procedure legs cannot be read; {} has none there",
+            compiled.counts.unread_leg_fields,
+            legs_path.display()
+        );
+    }
     if compiled.counts.unstored_altitudes > 0 {
         eprintln!(
             "==> WARNING: {} altitudes are below sea level or cannot be read; the pack has none there",

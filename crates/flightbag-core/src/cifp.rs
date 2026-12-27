@@ -21,6 +21,8 @@ pub enum CifpWaypointKind {
     TerminalWaypoint = 4,
     /// Surveyed runway landing threshold (`PG`, e.g. `RW22`).
     RunwayThreshold = 5,
+    /// Localizer of an instrument landing system (`PI`), only ever a recommended navaid.
+    Localizer = 6,
     /// Unfixed procedural leg (e.g. `VA`, `CA`, `VM` heading/altitude leg).
     Unfixed = 255,
 }
@@ -35,6 +37,7 @@ impl CifpWaypointKind {
             3 => Some(Self::EnrouteWaypoint),
             4 => Some(Self::TerminalWaypoint),
             5 => Some(Self::RunwayThreshold),
+            6 => Some(Self::Localizer),
             255 => Some(Self::Unfixed),
             _ => None,
         }
@@ -175,6 +178,120 @@ impl AltitudeConstraintKind {
             _ => None,
         }
     }
+}
+
+/// ARINC 424-18 speed limit description (`col 118`) on a procedure leg.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SpeedConstraintKind {
+    /// No published speed.
+    #[default]
+    None = 0,
+    /// Cross at the speed (`blank` / `@`).
+    At = 1,
+    /// Cross at or above the speed (`+`).
+    AtOrAbove = 2,
+    /// Cross at or below the speed (`-`).
+    AtOrBelow = 3,
+}
+
+impl SpeedConstraintKind {
+    /// Canonical single-byte pack tag.
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+}
+
+/// ARINC 424-18 turn direction (`col 44`) of a procedure leg.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TurnDirection {
+    /// Turn left.
+    Left = b'L',
+    /// Turn right.
+    Right = b'R',
+    /// Turn either way.
+    Either = b'E',
+}
+
+impl TurnDirection {
+    /// Canonical single-byte pack tag: the letter of the record.
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Length of a procedure leg (`cols 75..=78`): of the path, of a hold's inbound leg, to the DME
+/// distance that ends a `CD` or `VD` leg, or of the area a `PI` procedure turn must stay in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LegLength {
+    /// Tenths of a nautical mile.
+    DeciNm(u16),
+    /// Tenths of a minute.
+    DeciMinutes(u16),
+}
+
+/// Navaid that a procedure leg is flown by or checked against.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CifpLegNavaid {
+    /// Navaid identifier (`"SBJ"`, `"IBET"`).
+    pub ident: String,
+    /// Two-character ICAO region code.
+    pub icao_region: [u8; 2],
+    /// Navaid category.
+    pub kind: CifpWaypointKind,
+    /// WGS-84 latitude and longitude in micro-degrees, when the file has the navaid.
+    pub position_e6: Option<(i32, i32)>,
+    /// Magnetic bearing from the navaid to the leg's fix in tenths of a degree (theta).
+    pub theta_decideg: Option<u16>,
+    /// Distance from the navaid to the leg's fix in tenths of a nautical mile (rho). On an `AF`
+    /// leg it is the radius of the arc.
+    pub rho_deci_nm: Option<u16>,
+}
+
+/// Arc of an `RF` leg. It ends at the leg's fix, on the leg's course.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CifpLegArc {
+    /// Identifier of the centre fix (`"CFNPX"`).
+    pub center_ident: String,
+    /// Category of the centre fix.
+    pub center_kind: CifpWaypointKind,
+    /// WGS-84 latitude and longitude of the centre in micro-degrees, when the file has it.
+    pub center_e6: Option<(i32, i32)>,
+    /// Radius in thousandths of a nautical mile.
+    pub radius_milli_nm: u32,
+    /// Magnetic course at the start of the arc in tenths of a degree.
+    pub inbound_course_decideg: Option<u16>,
+}
+
+/// What a procedure leg is flown by, besides its fix and its altitudes.
+///
+/// Courses are magnetic, as published. The variation they were made with is not in the record.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CifpLegGuidance {
+    /// Two-character ICAO region code of the leg's fix.
+    pub icao_region: [u8; 2],
+    /// `true` when the fix is overflown before the turn to the next leg.
+    pub is_fly_over: bool,
+    /// Direction of the turn onto the leg, of the arc, or of the hold.
+    pub turn: Option<TurnDirection>,
+    /// `true` when [`Self::turn`] holds until the leg's path is captured.
+    pub turn_before_capture: bool,
+    /// Magnetic course in tenths of a degree: a heading on `V?` legs, the radial that ends an
+    /// `AF` leg, and the course at the end of an `RF` arc.
+    pub course_decideg: Option<u16>,
+    /// Length of the leg.
+    pub length: Option<LegLength>,
+    /// Required navigation performance in thousandths of a nautical mile.
+    pub rnp_milli_nm: Option<u16>,
+    /// Vertical angle in hundredths of a degree, negative downwards.
+    pub vertical_angle_centideg: Option<i16>,
+    /// How [`CifpProcedureLeg::speed_limit_kt`] limits the speed.
+    pub speed_constraint: SpeedConstraintKind,
+    /// Recommended navaid.
+    pub navaid: Option<CifpLegNavaid>,
+    /// Arc of an `RF` leg.
+    pub arc: Option<CifpLegArc>,
 }
 
 /// Two-character ARINC 424-18 leg path and terminator code (`cols 48..=49`, e.g. `IF`, `TF`, `DF`, `RF`).
@@ -334,6 +451,8 @@ pub struct CifpProcedureLeg {
     pub is_faf: bool,
     /// `true` when flagged as the Missed Approach Point (`MAPt`).
     pub is_mapt: bool,
+    /// Course, turn, length and the rest of what the leg is flown by.
+    pub guidance: CifpLegGuidance,
 }
 
 /// Named runway, common-core, or enroute/IAF transition inside a [`CifpProcedure`].
